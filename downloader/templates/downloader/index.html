@@ -1,0 +1,214 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OmniFetch — Video Downloader</title>
+    <link rel="stylesheet" href="{% static 'downloader/style.css' %}">
+</head>
+<body>
+    <header class="navbar">
+        <div class="nav-inner">
+            <div class="brand">
+                <strong>OmniFetch</strong>
+                <span class="brand-tag">Video &amp; Audio Downloader</span>
+            </div>
+            <div class="nav-status">
+                <span>FFmpeg: <strong>{% if ffmpeg_ready %}Ready{% else %}Unavailable{% endif %}</strong></span>
+                <span class="sep">|</span>
+                <span>YouTube Engine: <strong>{% if ejs_ready %}Ready{% else %}Standard{% endif %}</strong></span>
+            </div>
+        </div>
+    </header>
+
+    <main class="page-wrap">
+        <!-- Main URL Box -->
+        <section class="box">
+            <div class="box-header">
+                <h1>Download Video or Audio</h1>
+                <p>Enter a link from YouTube, Instagram, Facebook, X, Vimeo, or any video webpage.</p>
+            </div>
+
+            <form id="urlForm" class="url-form" autocomplete="off">
+                {% csrf_token %}
+                <div class="input-group">
+                    <input
+                        type="url"
+                        id="videoUrlInput"
+                        placeholder="https://www.youtube.com/watch?v=..."
+                        aria-label="Video URL"
+                        required
+                    >
+                    <button type="button" id="clearUrlBtn" class="btn-inline hidden" title="Clear URL">Clear</button>
+                    <button type="button" id="pasteUrlBtn" class="btn-inline btn-inline-border" title="Paste from clipboard">Paste</button>
+                </div>
+
+                <div class="form-actions">
+                    <button type="submit" id="analyzeBtn" class="btn btn-primary">
+                        <span class="btn-spinner hidden" id="analyzeSpinner"></span>
+                        <span id="analyzeBtnText">Fetch Qualities</span>
+                    </button>
+                    <button type="button" id="quickDownloadBtn" class="btn btn-dark">
+                        <span class="btn-spinner hidden" id="quickSpinner"></span>
+                        <span>Direct Download (Best MP4)</span>
+                    </button>
+                </div>
+            </form>
+
+            <details class="advanced-panel">
+                <summary>Advanced Options (Cookies / Restricted Videos)</summary>
+                <div class="advanced-body">
+                    <div class="form-field">
+                        <label for="browserCookiesSelect">Browser Cookies</label>
+                        <select id="browserCookiesSelect">
+                            <option value="none">None (Public Videos)</option>
+                            <option value="chrome">Google Chrome</option>
+                            <option value="edge">Microsoft Edge</option>
+                            <option value="firefox">Mozilla Firefox</option>
+                            <option value="brave">Brave</option>
+                        </select>
+                        <small>Use only if a video requires login or age check.</small>
+                    </div>
+
+                    <div class="form-field">
+                        <label for="cookiesFileInput">Upload <code>cookies.txt</code></label>
+                        <div class="file-row">
+                            <input type="file" id="cookiesFileInput" accept=".txt">
+                            <button type="button" id="uploadCookiesBtn" class="btn btn-secondary btn-sm">Upload</button>
+                            <button type="button" id="clearCookiesBtn" class="btn btn-danger-outline btn-sm {% if not has_cookie_file %}hidden{% endif %}">Remove</button>
+                        </div>
+                        <small id="cookieStatusText">
+                            {% if has_cookie_file %}
+                                Custom cookies.txt is active for this session.
+                            {% else %}
+                                Optional Netscape-format cookies.txt file.
+                            {% endif %}
+                        </small>
+                    </div>
+                </div>
+            </details>
+        </section>
+
+        <!-- Error Box -->
+        <div id="errorBanner" class="alert-box hidden" role="alert">
+            <div>
+                <strong>Error:</strong>
+                <span id="errorMessage"></span>
+            </div>
+            <button type="button" id="closeErrorBtn" class="alert-close" aria-label="Dismiss">×</button>
+        </div>
+
+        <!-- Active Download Progress Box -->
+        <section id="activeDownloadCard" class="box hidden">
+            <div class="progress-top">
+                <div>
+                    <div class="meta-line" id="jobAlgoTag">Processing</div>
+                    <h2 id="jobTitle" class="job-title">Preparing download...</h2>
+                    <div id="jobStageText" class="stage-label">Starting extraction...</div>
+                </div>
+                <div class="percent-readout" id="jobPercent">0%</div>
+            </div>
+
+            <div class="progress-bar-outer">
+                <div class="progress-bar-inner" id="jobProgressBar" style="width: 0%;"></div>
+            </div>
+
+            <div class="progress-stats">
+                <span id="jobSpeed">Speed: --</span>
+                <span id="jobEta">ETA: --</span>
+                <span id="jobQualityBadge">Quality: Best MP4</span>
+            </div>
+
+            <div id="jobCompleteActions" class="complete-bar hidden">
+                <a id="manualSaveLink" href="#" class="btn btn-primary btn-sm" download>Save File</a>
+                <span id="savedFileInfo" class="saved-meta"></span>
+            </div>
+        </section>
+
+        <!-- Video Preview & Format Selection Table -->
+        <section id="previewCard" class="box hidden">
+            <div class="media-summary">
+                <div class="thumb-box">
+                    <img id="previewThumb" src="" alt="Thumbnail">
+                    <span class="duration-tag" id="previewDuration">0:00</span>
+                </div>
+                <div class="media-meta">
+                    <div class="meta-line">
+                        <span id="previewPlatform">Web</span>
+                        <span>·</span>
+                        <span id="previewAlgorithm">Extractor</span>
+                    </div>
+                    <h2 id="previewTitle">Video Title</h2>
+                    <p class="creator-line">
+                        Uploader: <strong id="previewUploader">Unknown</strong>
+                        <span id="previewViews"></span>
+                    </p>
+                </div>
+            </div>
+
+            <div class="tabs-bar" role="tablist">
+                <button type="button" class="tab-btn active" data-tab="videoTab">Video (MP4)</button>
+                <button type="button" class="tab-btn" data-tab="audioTab">Audio (MP3 / M4A)</button>
+                <button type="button" class="tab-btn" data-tab="rawTab">All Raw Streams</button>
+            </div>
+
+            <div id="videoTab" class="tab-panel active">
+                <div class="table-wrap">
+                    <table class="format-table">
+                        <thead>
+                            <tr>
+                                <th>Quality</th>
+                                <th>Format</th>
+                                <th>Est. Size</th>
+                                <th class="col-action">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="videoPresetsGrid"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div id="audioTab" class="tab-panel">
+                <div class="table-wrap">
+                    <table class="format-table">
+                        <thead>
+                            <tr>
+                                <th>Quality</th>
+                                <th>Format</th>
+                                <th>Est. Size</th>
+                                <th class="col-action">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="audioPresetsGrid"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div id="rawTab" class="tab-panel">
+                <div class="table-wrap">
+                    <table class="format-table">
+                        <thead>
+                            <tr>
+                                <th>Stream</th>
+                                <th>Format</th>
+                                <th>Size</th>
+                                <th class="col-action">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="rawFormatsGrid"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>OmniFetch · Django &amp; yt-dlp Video Downloader</p>
+    </footer>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="{% static 'downloader/app.js' %}"></script>
+</body>
+</html>
