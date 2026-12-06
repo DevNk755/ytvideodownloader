@@ -15,7 +15,9 @@ from django.views.decorators.http import require_GET, require_POST
 from .engine import (
     ExtractionError,
     analyze_url,
+    detect_playlist_url,
     download_media,
+    download_playlist,
     get_ffmpeg_executable,
     get_js_runtimes,
 )
@@ -57,6 +59,8 @@ def _serialize_job(job: dict[str, Any]) -> dict[str, Any]:
     file_path = job.get('file_path', '')
     file_ready = bool(job.get('status') == 'completed' and file_path and os.path.exists(file_path))
     file_size = int(job.get('file_size') or 0)
+    downloaded_bytes = int(job.get('downloaded_bytes') or 0)
+    total_bytes = int(job.get('total_bytes') or 0)
     return {
         'id': job['id'],
         'url': job.get('url', ''),
@@ -70,6 +74,10 @@ def _serialize_job(job: dict[str, Any]) -> dict[str, Any]:
         'progress': round(float(job.get('progress') or 0.0), 1),
         'speed': job.get('speed', ''),
         'eta': job.get('eta', ''),
+        'downloaded_bytes': downloaded_bytes,
+        'total_bytes': total_bytes,
+        'human_downloaded': _format_size(downloaded_bytes),
+        'human_total': _format_size(total_bytes),
         'stage_message': job.get('stage_message', ''),
         'file_name': job.get('file_name', ''),
         'file_size': file_size,
@@ -104,12 +112,18 @@ def api_analyze(request):
         return JsonResponse({'error': 'Please paste a valid video URL.'}, status=400)
 
     browser_cookies = (payload.get('browser_cookies') or 'none').strip()
+    playlist_mode = (payload.get('playlist_mode') or 'auto').strip()
     cookie_file = request.session.get('cookie_file')
     if cookie_file and not os.path.exists(cookie_file):
         cookie_file = None
 
     try:
-        data = analyze_url(url, browser_cookies=browser_cookies, cookie_file=cookie_file)
+        data = analyze_url(
+            url,
+            browser_cookies=browser_cookies,
+            cookie_file=cookie_file,
+            playlist_mode=playlist_mode,
+        )
         return JsonResponse({'ok': True, 'data': data})
     except ExtractionError as exc:
         return JsonResponse({'ok': False, 'error': str(exc)}, status=422)
@@ -123,8 +137,11 @@ def _run_download_worker(
     format_choice: str,
     browser_cookies: str,
     cookie_file: str | None,
+    is_playlist: bool = False,
+    selected_entries: list[dict[str, str]] | None = None,
+    playlist_title: str = '',
 ) -> None:
-    """Background worker that executes the download pipeline in ephemeral memory."""
+    """Background worker that executes single video or full playlist download."""
     try:
         def on_progress(updates: dict[str, Any]) -> None:
             with _JOBS_LOCK:
@@ -132,14 +149,26 @@ def _run_download_worker(
                     _ACTIVE_JOBS[job_id].update(updates)
                     _ACTIVE_JOBS[job_id]['_ts'] = time.time()
 
-        result = download_media(
-            job_id=job_id,
-            url=url,
-            format_choice=format_choice,
-            browser_cookies=browser_cookies,
-            cookie_file=cookie_file,
-            progress_cb=on_progress,
-        )
+        if is_playlist:
+            result = download_playlist(
+                job_id=job_id,
+                url=url,
+                format_choice=format_choice,
+                selected_entries=selected_entries,
+                playlist_title=playlist_title,
+                browser_cookies=browser_cookies,
+                cookie_file=cookie_file,
+                progress_cb=on_progress,
+            )
+        else:
+            result = download_media(
+                job_id=job_id,
+                url=url,
+                format_choice=format_choice,
+                browser_cookies=browser_cookies,
+                cookie_file=cookie_file,
+                progress_cb=on_progress,
+            )
 
         with _JOBS_LOCK:
             if job_id in _ACTIVE_JOBS:
@@ -189,6 +218,9 @@ def api_download(request):
     thumbnail = (payload.get('thumbnail') or '').strip()[:2000]
     platform = (payload.get('platform') or 'Web').strip()[:100]
     browser_cookies = (payload.get('browser_cookies') or 'none').strip()
+    is_explicit_pl, _ = detect_playlist_url(url)
+    is_playlist = bool(payload.get('is_playlist')) or is_explicit_pl
+    selected_entries = payload.get('selected_entries') if isinstance(payload.get('selected_entries'), list) else None
 
     cookie_file = request.session.get('cookie_file')
     if cookie_file and not os.path.exists(cookie_file):
@@ -208,7 +240,7 @@ def api_download(request):
         'progress': 0.0,
         'speed': '',
         'eta': '',
-        'stage_message': 'Starting extraction pipeline...',
+        'stage_message': 'Starting playlist pipeline...' if is_playlist else 'Starting extraction pipeline...',
         'file_path': '',
         'file_name': '',
         'file_size': 0,
@@ -221,7 +253,7 @@ def api_download(request):
 
     worker = threading.Thread(
         target=_run_download_worker,
-        args=(job_id, url, format_choice, browser_cookies, cookie_file),
+        args=(job_id, url, format_choice, browser_cookies, cookie_file, is_playlist, selected_entries, title),
         daemon=True,
     )
     worker.start()

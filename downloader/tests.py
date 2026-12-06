@@ -1,5 +1,6 @@
 import json
 import tempfile
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -8,9 +9,12 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 from .engine import (
+    ExtractionError,
     _format_selector_for_choice,
     build_quality_options,
     detect_platform,
+    detect_playlist_url,
+    download_playlist,
     format_bytes,
     format_duration,
     is_youtube_url,
@@ -26,6 +30,62 @@ class EngineUnitTests(TestCase):
         self.assertTrue(is_youtube_url('https://m.youtube.com/shorts/abc123'))
         self.assertFalse(is_youtube_url('https://vimeo.com/123456'))
 
+    def test_playlist_url_detection(self):
+        self.assertEqual(
+            detect_playlist_url('https://www.youtube.com/playlist?list=PL12345'),
+            (True, True),
+        )
+        self.assertEqual(
+            detect_playlist_url('https://www.youtube.com/watch?v=abc&list=PL12345'),
+            (False, True),
+        )
+        self.assertEqual(
+            detect_playlist_url('https://www.youtube.com/watch?v=abc'),
+            (False, False),
+        )
+
+    def test_download_playlist_packages_zip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with override_settings(DOWNLOADS_ROOT=Path(tmpdir)):
+                entries = [
+                    {'url': 'https://www.youtube.com/watch?v=v1', 'title': 'First Video'},
+                    {'url': 'https://www.youtube.com/watch?v=v2', 'title': 'Unavailable Video'},
+                    {'url': 'https://www.youtube.com/watch?v=v3', 'title': 'Third Video'},
+                ]
+
+                def fake_download_media(job_id, url, **kwargs):
+                    item_dir = Path(tmpdir) / job_id
+                    item_dir.mkdir(parents=True, exist_ok=True)
+                    if 'v2' in url:
+                        raise ExtractionError('Private video')
+                    f = item_dir / ('first.mp4' if 'v1' in url else 'third.mp4')
+                    f.write_bytes(b'fake-mp4-data')
+                    return {
+                        'title': 'First Video' if 'v1' in url else 'Third Video',
+                        'thumbnail': '',
+                        'platform': 'YouTube',
+                        'algorithm_used': 'YouTube EJS + Default Client',
+                        'file_path': str(f),
+                        'file_name': f.name,
+                        'file_size': f.stat().st_size,
+                    }
+
+                with patch('downloader.engine.download_media', side_effect=fake_download_media):
+                    res = download_playlist(
+                        job_id='pl-test',
+                        url='https://www.youtube.com/playlist?list=PL123',
+                        selected_entries=entries,
+                        playlist_title='My Study Playlist',
+                    )
+
+                zip_path = Path(res['file_path'])
+                self.assertTrue(zip_path.exists())
+                self.assertEqual(zip_path.name, 'My Study Playlist.zip')
+                self.assertIn('2/3 videos', res['algorithm_used'])
+                with zipfile.ZipFile(zip_path, 'r') as zf:
+                    names = zf.namelist()
+                    self.assertEqual(names, ['001 - First Video.mp4', '003 - Third Video.mp4'])
+
     def test_platform_detection(self):
         self.assertEqual(detect_platform('https://youtu.be/abc'), 'YouTube')
         self.assertEqual(detect_platform('https://www.instagram.com/reel/xyz/'), 'Instagram')
@@ -37,11 +97,11 @@ class EngineUnitTests(TestCase):
         self.assertEqual(format_duration(3661), '1:01:01')
         self.assertEqual(format_duration(None), 'Live / Unknown')
         self.assertEqual(format_bytes(1024), '1.0 KB')
-        self.assertEqual(format_bytes(1024 * 1024 * 2), '2.0 MB')
+        self.assertEqual(format_bytes(1024 * 1024 * 2), '2.00 MB')
 
     def test_build_quality_options(self):
         mock_info = {
-            'filesize_approx': 5_000_000,
+            'duration': 60,
             'formats': [
                 {'format_id': '140', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a', 'abr': 128, 'filesize': 1_000_000},
                 {'format_id': '137', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'none', 'height': 1080, 'fps': 30, 'tbr': 2000, 'filesize': 4_000_000},
@@ -49,11 +109,14 @@ class EngineUnitTests(TestCase):
             ],
         }
         options = build_quality_options(mock_info)
-        preset_ids = [item['id'] for item in options['video_presets']]
-        self.assertIn('best_mp4', preset_ids)
-        self.assertIn('height_1080', preset_ids)
-        self.assertIn('height_360', preset_ids)
+        by_id = {item['id']: item for item in options['video_presets']}
+        self.assertIn('best_mp4', by_id)
+        self.assertIn('height_1080', by_id)
+        self.assertIn('height_360', by_id)
+        self.assertEqual(by_id['best_mp4']['size_bytes'], 5_000_000)
+        self.assertEqual(by_id['height_1080']['size_bytes'], 5_000_000)
         self.assertEqual([a['id'] for a in options['audio_presets']], ['audio_mp3', 'audio_m4a'])
+        self.assertEqual(options['audio_presets'][1]['size_bytes'], 1_000_000)
         self.assertEqual(len(options['raw_formats']), 3)
 
     def test_format_selector_mapping(self):
@@ -102,6 +165,9 @@ class ViewIntegrationTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, 'OmniFetch')
         self.assertContains(resp, 'Fetch Qualities')
+        self.assertContains(resp, 'themeToggleBtn')
+        self.assertContains(resp, 'playlistModeCheckbox')
+        self.assertContains(resp, 'playlistCard')
 
     def test_analyze_requires_url(self):
         resp = self.client.post(

@@ -1,33 +1,48 @@
 {% load static %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OmniFetch — Video Downloader</title>
-    <link rel="stylesheet" href="{% static 'downloader/style.css' %}">
+    <title>OmniFetch — Video &amp; Playlist Downloader</title>
+    <script>
+        (function () {
+            try {
+                var saved = localStorage.getItem('omnifetch-theme');
+                if (saved === 'dark') {
+                    document.documentElement.setAttribute('data-theme', 'dark');
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <link rel="stylesheet" href="{% static 'downloader/style.css' %}?v=4">
 </head>
 <body>
     <header class="navbar">
         <div class="nav-inner">
             <div class="brand">
                 <strong>OmniFetch</strong>
-                <span class="brand-tag">Video &amp; Audio Downloader</span>
+                <span class="brand-tag">Video &amp; Playlist Downloader</span>
             </div>
-            <div class="nav-status">
-                <span>FFmpeg: <strong>{% if ffmpeg_ready %}Ready{% else %}Unavailable{% endif %}</strong></span>
-                <span class="sep">|</span>
-                <span>YouTube Engine: <strong>{% if ejs_ready %}Ready{% else %}Standard{% endif %}</strong></span>
+            <div class="nav-right">
+                <div class="nav-status">
+                    <span>FFmpeg: <strong>{% if ffmpeg_ready %}Ready{% else %}Unavailable{% endif %}</strong></span>
+                    <span class="sep">|</span>
+                    <span>YouTube: <strong>{% if ejs_ready %}Ready{% else %}Standard{% endif %}</strong></span>
+                </div>
+                <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm theme-btn" aria-label="Toggle dark mode">
+                    Dark Mode
+                </button>
             </div>
         </div>
     </header>
 
     <main class="page-wrap">
-        <!-- Main URL Box -->
+        <!-- Main URL Input Box -->
         <section class="box">
             <div class="box-header">
-                <h1>Download Video or Audio</h1>
-                <p>Enter a link from YouTube, Instagram, Facebook, X, Vimeo, or any video webpage.</p>
+                <h1>Download Video, Audio, or Full YouTube Playlist</h1>
+                <p>Paste any video or YouTube playlist link. Playlists are packaged cleanly as a .zip and auto-saved to your laptop.</p>
             </div>
 
             <form id="urlForm" class="url-form" autocomplete="off">
@@ -36,12 +51,19 @@
                     <input
                         type="url"
                         id="videoUrlInput"
-                        placeholder="https://www.youtube.com/watch?v=..."
-                        aria-label="Video URL"
+                        placeholder="https://www.youtube.com/watch?v=... or https://www.youtube.com/playlist?list=..."
+                        aria-label="Video or Playlist URL"
                         required
                     >
                     <button type="button" id="clearUrlBtn" class="btn-inline hidden" title="Clear URL">Clear</button>
                     <button type="button" id="pasteUrlBtn" class="btn-inline btn-inline-border" title="Paste from clipboard">Paste</button>
+                </div>
+
+                <div class="mode-bar">
+                    <label class="checkbox-label">
+                        <input type="checkbox" id="playlistModeCheckbox">
+                        <span>Playlist Mode (download full YouTube playlist if link contains <code>list=</code>)</span>
+                    </label>
                 </div>
 
                 <div class="form-actions">
@@ -51,7 +73,7 @@
                     </button>
                     <button type="button" id="quickDownloadBtn" class="btn btn-dark">
                         <span class="btn-spinner hidden" id="quickSpinner"></span>
-                        <span>Direct Download (Best MP4)</span>
+                        <span id="quickBtnText">Direct Download (Best MP4)</span>
                     </button>
                 </div>
             </form>
@@ -90,7 +112,7 @@
             </details>
         </section>
 
-        <!-- Error Box -->
+        <!-- Error Alert Box -->
         <div id="errorBanner" class="alert-box hidden" role="alert">
             <div>
                 <strong>Error:</strong>
@@ -115,19 +137,25 @@
             </div>
 
             <div class="progress-stats">
+                <span id="jobDownloaded">Downloaded: --</span>
                 <span id="jobSpeed">Speed: --</span>
-                <span id="jobEta">ETA: --</span>
+                <span id="jobEta">Progress: --</span>
                 <span id="jobQualityBadge">Quality: Best MP4</span>
             </div>
 
             <div id="jobCompleteActions" class="complete-bar hidden">
-                <a id="manualSaveLink" href="#" class="btn btn-primary btn-sm" download>Save File</a>
+                <a id="manualSaveLink" href="#" class="btn btn-primary btn-sm" download>Save to Laptop</a>
                 <span id="savedFileInfo" class="saved-meta"></span>
             </div>
         </section>
 
-        <!-- Video Preview & Format Selection Table -->
+        <!-- Single Video Preview & Quality Table -->
         <section id="previewCard" class="box hidden">
+            <div id="playlistDetectedBar" class="notice-bar hidden">
+                <span>This link also contains a YouTube playlist.</span>
+                <button type="button" id="loadFullPlaylistBtn" class="btn btn-secondary btn-sm">Load Full Playlist</button>
+            </div>
+
             <div class="media-summary">
                 <div class="thumb-box">
                     <img id="previewThumb" src="" alt="Thumbnail">
@@ -148,9 +176,9 @@
             </div>
 
             <div class="tabs-bar" role="tablist">
-                <button type="button" class="tab-btn active" data-tab="videoTab">Video (MP4)</button>
-                <button type="button" class="tab-btn" data-tab="audioTab">Audio (MP3 / M4A)</button>
-                <button type="button" class="tab-btn" data-tab="rawTab">All Raw Streams</button>
+                <button type="button" class="tab-btn active" data-tab="videoTab" id="tabVideoBtn">Video (MP4)</button>
+                <button type="button" class="tab-btn" data-tab="audioTab" id="tabAudioBtn">Audio (MP3 / M4A)</button>
+                <button type="button" class="tab-btn" data-tab="rawTab" id="tabRawBtn">All Raw Streams</button>
             </div>
 
             <div id="videoTab" class="tab-panel active">
@@ -160,7 +188,7 @@
                             <tr>
                                 <th>Quality</th>
                                 <th>Format</th>
-                                <th>Est. Size</th>
+                                <th>Download Size</th>
                                 <th class="col-action">Action</th>
                             </tr>
                         </thead>
@@ -176,7 +204,7 @@
                             <tr>
                                 <th>Quality</th>
                                 <th>Format</th>
-                                <th>Est. Size</th>
+                                <th>Download Size</th>
                                 <th class="col-action">Action</th>
                             </tr>
                         </thead>
@@ -192,7 +220,7 @@
                             <tr>
                                 <th>Stream</th>
                                 <th>Format</th>
-                                <th>Size</th>
+                                <th>Download Size</th>
                                 <th class="col-action">Action</th>
                             </tr>
                         </thead>
@@ -201,14 +229,62 @@
                 </div>
             </div>
         </section>
+
+        <!-- YouTube Playlist Preview & Batch Download Box -->
+        <section id="playlistCard" class="box hidden">
+            <div class="media-summary">
+                <div class="thumb-box">
+                    <img id="playlistThumb" src="" alt="Playlist Thumbnail">
+                    <span class="duration-tag" id="playlistCountBadge">0 Videos</span>
+                </div>
+                <div class="media-meta">
+                    <div class="meta-line">
+                        <span id="playlistPlatform">YouTube Playlist</span>
+                        <span>·</span>
+                        <span id="playlistAlgorithm">Playlist Extractor</span>
+                    </div>
+                    <h2 id="playlistTitle">Playlist Title</h2>
+                    <p class="creator-line">
+                        Channel: <strong id="playlistUploader">Creator</strong>
+                        <span id="playlistSkippedNote"></span>
+                    </p>
+                </div>
+            </div>
+
+            <div class="playlist-controls">
+                <div class="pl-control-group">
+                    <label for="playlistQualitySelect">Playlist Quality:</label>
+                    <select id="playlistQualitySelect"></select>
+                </div>
+                <button type="button" id="downloadPlaylistBtn" class="btn btn-primary">
+                    Download Selected Playlist (.zip)
+                </button>
+            </div>
+
+            <div class="table-wrap playlist-table-wrap">
+                <table class="format-table">
+                    <thead>
+                        <tr>
+                            <th class="col-check">
+                                <input type="checkbox" id="playlistSelectAll" checked title="Select / Unselect All">
+                            </th>
+                            <th class="col-num">#</th>
+                            <th>Video Title</th>
+                            <th class="col-dur">Duration</th>
+                        </tr>
+                    </thead>
+                    <tbody id="playlistEntriesBody"></tbody>
+                </table>
+            </div>
+        </section>
     </main>
 
     <footer class="footer">
-        <p>OmniFetch · Django &amp; yt-dlp Video Downloader</p>
+        <p>OmniFetch · Django &amp; yt-dlp Video &amp; Playlist Downloader</p>
     </footer>
 
     <div id="toast" class="toast hidden"></div>
 
-    <script src="{% static 'downloader/app.js' %}"></script>
+    <script src="{% static 'downloader/app.js' %}?v=4"></script>
 </body>
 </html>
